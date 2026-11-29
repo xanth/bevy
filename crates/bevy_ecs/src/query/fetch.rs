@@ -5044,6 +5044,105 @@ mod tests {
         assert!(all_jobs.len() >= 2);
     }
 
+    // Tests that parallel contiguous iteration hands out matching slices when
+    // it splits a table, for every kind of contiguous query data. `Entity`,
+    // `&T` and `Ref<T>` receive the whole table's entities along with the
+    // range of rows to fetch, so their slices must be cut from the range.
+    #[cfg(all(feature = "multi_threaded", feature = "std"))]
+    #[test]
+    fn contiguous_par_iter_split_table_slices_test() {
+        #[derive(Component)]
+        struct A(u32);
+
+        #[derive(Component)]
+        struct B(u32);
+
+        #[derive(Component)]
+        struct C(u32);
+
+        // Build a task pool.
+        bevy_tasks::ComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+
+        // Spawn 1000 entities in a single table, so that 64-row batches split
+        // it into many ranges.
+        let mut world = World::new();
+        let entities = (0..1000)
+            .map(|id| world.spawn((A(id), B(id), C(0))).id())
+            .collect::<Vec<_>>();
+
+        // Record which entity each row was paired with.
+        let seen = Mutex::new(Vec::new());
+        let mut contiguous_query = world.query::<(Entity, &A, Ref<B>, &mut C)>();
+        contiguous_query
+            .contiguous_par_iter_mut(&mut world)
+            .unwrap()
+            .batching_strategy(BatchingStrategy::fixed(64))
+            .for_each(|(es, as_, bs, mut cs)| {
+                assert!(!es.is_empty());
+                assert_eq!(as_.len(), es.len());
+                assert_eq!(bs.len(), es.len());
+                assert_eq!(cs.len(), es.len());
+                let mut seen = seen.lock().unwrap();
+                for i in 0..es.len() {
+                    assert_eq!(as_[i].0, bs[i].0);
+                    cs[i].0 = as_[i].0 + 1;
+                    seen.push((es[i], as_[i].0));
+                }
+            });
+
+        // Every row was visited once, next to its own entity.
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort_unstable_by_key(|&(_, id)| id);
+        assert_eq!(seen.len(), entities.len());
+        for (id, (entity, seen_id)) in seen.into_iter().enumerate() {
+            assert_eq!(seen_id as usize, id);
+            assert_eq!(entity, entities[id]);
+            assert_eq!(world.get::<C>(entity).unwrap().0, seen_id + 1);
+        }
+    }
+
+    // Tests that a table filling a batch exactly doesn't cause an empty range
+    // of the next table to be added to that batch.
+    #[cfg(all(feature = "multi_threaded", feature = "std"))]
+    #[test]
+    fn contiguous_par_iter_exact_batch_test() {
+        #[derive(Component)]
+        struct A;
+
+        #[derive(Component)]
+        struct B;
+
+        // Build a task pool.
+        bevy_tasks::ComputeTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+
+        // The first table holds exactly one batch of rows.
+        let mut world = World::new();
+        for _ in 0..64 {
+            world.spawn(A);
+        }
+        for _ in 0..100 {
+            world.spawn((A, B));
+        }
+
+        let (total_chunks, total_rows) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let mut contiguous_query = world.query::<&A>();
+        contiguous_query
+            .contiguous_par_iter(&world)
+            .unwrap()
+            .batching_strategy(BatchingStrategy::fixed(64))
+            .for_each(|as_| {
+                assert!(!as_.is_empty());
+                total_chunks.fetch_add(1, Ordering::Relaxed);
+                total_rows.fetch_add(as_.len(), Ordering::Relaxed);
+            });
+
+        assert_eq!(total_rows.load(Ordering::Relaxed), 164);
+        if bevy_tasks::ComputeTaskPool::get().thread_num() > 1 {
+            // 64 rows, then 64 and 36 rows of the second table.
+            assert_eq!(total_chunks.load(Ordering::Relaxed), 3);
+        }
+    }
+
     // Tests that attempting to contiguously iterate in parallel over a query
     // that contains sparse sets fails (as the query isn't dense).
     #[cfg(all(feature = "multi_threaded", feature = "std"))]
